@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'notificacoes.dart';
 import 'state.dart';
 import 'nivel.dart';
 import 'telas.dart';
@@ -393,7 +394,7 @@ class MaisTela extends StatelessWidget {
                 fontWeight: FontWeight.w800)),
       );
 
-  Widget _item(IconData icone, String titulo, String subtitulo,
+  Widget _item(IconData icone, String tit, String subtitulo,
       VoidCallback onTap, {Color? cor}) {
     final destaque = cor ?? kAzul;
     return Padding(
@@ -423,8 +424,7 @@ class MaisTela extends StatelessWidget {
               Expanded(child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  Text(titulo, style: const TextStyle(
-                      fontSize: 15, fontWeight: FontWeight.w700)),
+                  Text(tit, style: titulo(21)),
                   const SizedBox(height: 3),
                   Text(subtitulo, style: const TextStyle(
                       color: kMudo, fontSize: 12, height: 1.25)),
@@ -497,6 +497,9 @@ class MaisTela extends StatelessWidget {
             _item(Icons.tune_rounded, 'Configurações',
                 'Descanso e comportamento do aplicativo',
                 () => _abrir(context, const ConfigTela())),
+            _item(Icons.notifications_active_outlined, 'Notificações',
+                'Sono, treino, água e resumo da semana',
+                () => _abrir(context, const NotificacoesTela())),
             _item(Icons.privacy_tip_outlined, 'Privacidade e dados',
                 'Veja o que fica salvo e exporte seus dados',
                 () => _abrir(context, const PrivacidadeTela())),
@@ -539,8 +542,11 @@ class ConfigTela extends StatelessWidget {
                 children: [
                   Text('Descanso entre séries', style: titulo(26)),
                   const SizedBox(height: 4),
-                  Text('${app.descanso} segundos',
+                  Text('${app.descanso} segundos (base)',
                       style: const TextStyle(color: kMudo)),
+                  const Text(
+                      'O app ajusta por exercício: pesado descansa mais, leve descansa menos.',
+                      style: TextStyle(color: kMudo, fontSize: 12)),
                   Slider(
                     min: 30,
                     max: 180,
@@ -563,11 +569,78 @@ class ConfigTela extends StatelessWidget {
                 onChanged: (v) => app.setManterTela(v),
               ),
             ),
+            const SizedBox(height: 12),
+            Vidro(
+              child: SwitchListTile(
+                contentPadding: EdgeInsets.zero,
+                title: Text('Aviso do banco', style: titulo(22)),
+                subtitle: const Text(
+                    'Em exercícios com "Banco" no equipamento, mostra o atalho do nível para ajustar o ângulo',
+                    style: TextStyle(color: kMudo)),
+                value: app.avisoBanco,
+                onChanged: (v) => app.setAvisoBanco(v),
+              ),
+            ),
           ],
         ),
       ),
     );
   }
+}
+
+Future<void> _backups(BuildContext context) async {
+  final msg = ScaffoldMessenger.of(context);
+  List<Map<String, dynamic>> lista;
+  try {
+    lista = await app.listarBackups();
+  } catch (e) {
+    msg.showSnackBar(SnackBar(content: Text('Não consegui ler os backups: $e')));
+    return;
+  }
+  if (!context.mounted) return;
+  final id = await showDialog<String>(
+    context: context,
+    builder: (d) => AlertDialog(
+      title: const Text('Backups automáticos'),
+      content: SizedBox(
+        width: double.maxFinite,
+        child: lista.isEmpty
+            ? const Text(
+                'Ainda não há backups. Eles são criados sozinhos quando você finaliza um treino.')
+            : ListView(
+                shrinkWrap: true,
+                children: [
+                  for (final b in lista)
+                    ListTile(
+                      dense: true,
+                      title: Text(fmtDataIso('${b['criado_em']}')),
+                      subtitle: Text('${b['sessoes']} treinos no histórico'),
+                      onTap: () => Navigator.pop(d, '${b['id']}'),
+                    ),
+                ],
+              ),
+      ),
+      actions: [
+        TextButton(onPressed: () => Navigator.pop(d), child: const Text('Fechar')),
+      ],
+    ),
+  );
+  if (id == null || !context.mounted) return;
+  final ok = await showDialog<bool>(
+    context: context,
+    builder: (d) => AlertDialog(
+      title: const Text('Restaurar este backup?'),
+      content: const Text(
+          'Seus dados atuais serão trocados pelos desse backup. Isso não pode ser desfeito.'),
+      actions: [
+        TextButton(onPressed: () => Navigator.pop(d, false), child: const Text('Cancelar')),
+        TextButton(onPressed: () => Navigator.pop(d, true), child: const Text('Restaurar')),
+      ],
+    ),
+  );
+  if (ok != true) return;
+  final erro = await app.restaurarBackup(id);
+  msg.showSnackBar(SnackBar(content: Text(erro ?? 'Backup restaurado.')));
 }
 
 Future<void> _restaurar(BuildContext context) async {
@@ -612,27 +685,24 @@ class PrivacidadeTela extends StatelessWidget {
         padding: const EdgeInsets.all(16),
         children: [
           Vidro(
-            child: const Column(
+            child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Text('O que fica salvo',
-                    style: TextStyle(fontWeight: FontWeight.w700)),
+                Text('O que fica salvo', style: titulo(20)),
                 SizedBox(height: 6),
                 Text(
                   'Seu treino, histórico, avaliações, água, cargas e anotações ficam no celular e, se você entrou com o Google, também na sua conta na nuvem (Firebase). Cada conta só enxerga os próprios dados.',
                   style: TextStyle(color: kMudo),
                 ),
                 SizedBox(height: 14),
-                Text('Conta Google',
-                    style: TextStyle(fontWeight: FontWeight.w700)),
+                Text('Conta Google', style: titulo(20)),
                 SizedBox(height: 6),
                 Text(
                   'Usada para mostrar seu nome e foto e para separar e salvar seus dados na nuvem. O login é opcional: sem ele, tudo fica só neste celular.',
                   style: TextStyle(color: kMudo),
                 ),
                 SizedBox(height: 14),
-                Text('Dados de saúde',
-                    style: TextStyle(fontWeight: FontWeight.w700)),
+                Text('Dados de saúde', style: titulo(20)),
                 SizedBox(height: 6),
                 Text(
                   'Peso e medidas são opcionais e servem só para acompanhar sua evolução. O app não faz diagnóstico médico.',
@@ -654,42 +724,57 @@ class PrivacidadeTela extends StatelessWidget {
                     app.uid == null
                         ? 'Entre com o Google para salvar na nuvem.'
                         : app.erroNuvem != null
-                            ? 'Sem conexão com a nuvem agora. Tentando de novo...'
+                            ? 'Sem conexão com a nuvem agora. Tentando de novo...\n${app.erroNuvem!.length > 160 ? app.erroNuvem!.substring(0, 160) : app.erroNuvem}'
                             : app.ultimaSync == null
                                 ? 'Sincronizando...'
                                 : 'Salvo na nuvem (${app.email ?? ''}) às ${fmtDataIso(app.ultimaSync!.toIso8601String()).split(' ').last}',
                     style: const TextStyle(color: kMudo),
                   ),
+                  if (app.uid != null && app.temPendenteNuvem)
+                    const Padding(
+                      padding: EdgeInsets.only(top: 6),
+                      child: Text(
+                        'Há alterações ainda não enviadas para a nuvem.',
+                        style: TextStyle(color: Colors.orangeAccent),
+                      ),
+                    ),
                   const SizedBox(height: 12),
-                  OutlinedButton.icon(
-                    style: estiloContorno,
-                    onPressed: app.uid == null ? null : () => app.sincronizar(),
-                    icon: const Icon(Icons.cloud_sync_outlined),
-                    label: const Text('Sincronizar agora'),
+                  ItemAcao(
+                    icone: Icons.cloud_sync_outlined,
+                    tit: 'Sincronizar agora',
+                    subtitulo: 'Envie seus dados para a nuvem agora',
+                    espacoAbaixo: 0,
+                    onTap: app.uid == null ? null : () => app.sincronizar(),
                   ),
                 ],
               ),
             ),
           ),
           const SizedBox(height: 16),
-          OutlinedButton.icon(
-            style: estiloContorno,
-            onPressed: () => _restaurar(context),
-            icon: const Icon(Icons.restore),
-            label: const Text('Restaurar dados (colar JSON)'),
+          if (app.uid != null)
+            ItemAcao(
+              icone: Icons.cloud_download_outlined,
+              tit: 'Backups automáticos',
+              subtitulo: 'Cópia guardada na conta a cada treino finalizado',
+              onTap: () => _backups(context),
+            ),
+          ItemAcao(
+            icone: Icons.restore,
+            tit: 'Restaurar dados (colar JSON)',
+            subtitulo: 'Recupere seus dados de um backup',
+            onTap: () => _restaurar(context),
           ),
-          const SizedBox(height: 10),
-          FilledButton.icon(
-            style: estiloPrimario,
-            onPressed: () async {
+          ItemAcao(
+            icone: Icons.copy,
+            tit: 'Exportar meus dados',
+            subtitulo: 'Copie seus dados em JSON para guardar',
+            onTap: () async {
               final msg = ScaffoldMessenger.of(context);
               await Clipboard.setData(ClipboardData(text: app.exportar()));
               msg.showSnackBar(const SnackBar(
                   content: Text(
                       'Dados copiados (JSON). Cole em um app de notas para guardar.')));
             },
-            icon: const Icon(Icons.copy),
-            label: const Text('Exportar meus dados'),
           ),
         ],
       ),
@@ -837,14 +922,15 @@ class MeuPlanoTela extends StatelessWidget {
                           style: TextStyle(color: kMudo, fontSize: 11.5)),
                     ],
                     const SizedBox(height: 16),
-                    OutlinedButton.icon(
-                      style: estiloContorno,
-                      onPressed: () => Navigator.push(
+                    ItemAcao(
+                      icone: Icons.settings_outlined,
+                      tit: 'Editar meu plano de treino',
+                      subtitulo: 'Dias, exercícios e ordem da ficha',
+                      espacoAbaixo: 0,
+                      onTap: () => Navigator.push(
                         context,
                         MaterialPageRoute(builder: (_) => const EditarPlanoTela()),
                       ),
-                      icon: const Icon(Icons.settings_outlined),
-                      label: const Text('Editar meu plano de treino'),
                     ),
                   ],
                 ),

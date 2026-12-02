@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
 import 'extras.dart';
+import 'notificacoes.dart';
 import 'evolucao.dart';
 import 'state.dart';
 import 'telas.dart';
@@ -8,6 +9,7 @@ import 'transicao.dart';
 import 'nutricao.dart';
 import 'passos.dart';
 import 'sono_calendario.dart';
+import 'noticias.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -52,9 +54,12 @@ class TreinoApp extends StatelessWidget {
           backgroundColor: Colors.transparent,
           elevation: 0,
           scrolledUnderElevation: 0,
+          // Deixa o canto superior direito livre para a logo (marca d'água).
+          actionsPadding: EdgeInsetsDirectional.only(end: 68),
         ),
       ),
-      builder: (context, child) => Fundo(child: child ?? const SizedBox()),
+      builder: (context, child) =>
+          Fundo(child: MarcaDagua(child: child ?? const SizedBox())),
       home: ListenableBuilder(
         listenable: app,
         builder: (context, _) => (app.logado || app.pulouLogin)
@@ -71,7 +76,8 @@ class Shell extends StatefulWidget {
   State<Shell> createState() => _ShellEstado();
 }
 
-class _ShellEstado extends State<Shell> with SingleTickerProviderStateMixin {
+class _ShellEstado extends State<Shell>
+    with SingleTickerProviderStateMixin, WidgetsBindingObserver {
   int i = 0;
   bool _compacto = false;
   late final AnimationController _pulso;
@@ -81,6 +87,8 @@ class _ShellEstado extends State<Shell> with SingleTickerProviderStateMixin {
     super.initState();
     _pulso = AnimationController(vsync: this, duration: const Duration(milliseconds: 900))..repeat(reverse: true);
     app.xpAviso.addListener(_aoXp);
+    WidgetsBinding.instance.addObserver(this);
+    Notificacoes.iniciar();
     WidgetsBinding.instance.addPostFrameCallback((_) async {
       if (!mounted) return;
       // Treino em andamento? Volta direto para ele.
@@ -93,7 +101,16 @@ class _ShellEstado extends State<Shell> with SingleTickerProviderStateMixin {
   }
 
   @override
+  void didChangeAppLifecycleState(AppLifecycleState estado) {
+    // Ao sair ou voltar para o app, confirma que os dados foram para a nuvem.
+    app.sincronizarSeNecessario();
+    // Ao sair, atualiza os lembretes (o plano pode ter mudado).
+    if (estado == AppLifecycleState.paused) Notificacoes.reagendar();
+  }
+
+  @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     app.xpAviso.removeListener(_aoXp);
     _pulso.dispose();
     super.dispose();
@@ -159,21 +176,25 @@ class _ShellEstado extends State<Shell> with SingleTickerProviderStateMixin {
           builder: (context, child) {
             final t = sel ? _pulso.value : 0.0;
             final escala = sel ? 1.0 + (0.055 * t) : 1.0;
+            final corpo = AnimatedContainer(
+              duration: const Duration(milliseconds: 220),
+              width: _compacto ? 36 : 42,
+              height: _compacto ? 34 : 38,
+              decoration: BoxDecoration(
+                color: sel ? branco(.18 + (.05 * t)) : Colors.transparent,
+                borderRadius: BorderRadius.circular(30),
+              ),
+              child: child,
+            );
             return Transform.scale(
               scale: escala,
-              child: AnimatedContainer(
-                duration: const Duration(milliseconds: 220),
-                width: _compacto ? 40 : 48,
-                height: _compacto ? 36 : 42,
-                decoration: BoxDecoration(
-                  color: sel ? branco(.18 + (.05 * t)) : Colors.transparent,
-                  borderRadius: BorderRadius.circular(30),
-                  boxShadow: sel
-                      ? [BoxShadow(color: kAzul.withOpacity(.20 + (.25 * t)), blurRadius: 12 + (8 * t), spreadRadius: .5 + t)]
-                      : const [],
-                ),
-                child: child,
-              ),
+              child: sel
+                  ? AnelBrilho(
+                      cor: Colors.white,
+                      raio: 30,
+                      intensidade: 0.4,
+                      child: corpo)
+                  : corpo,
             );
           },
           child: Icon(icone, size: _compacto ? 17 : 18, color: sel ? Colors.white : kMudo),
@@ -197,6 +218,7 @@ class _ShellEstado extends State<Shell> with SingleTickerProviderStateMixin {
                 const BibliotecaTela(),
                 const NutricaoTela(),
                 const SonoCalendarioTela(),
+                const NoticiasTela(),
                 MaisTela(irPara: _ir),
               ],
             ),
@@ -218,7 +240,8 @@ class _ShellEstado extends State<Shell> with SingleTickerProviderStateMixin {
                       _btn(2, Icons.fitness_center, 'Biblioteca'),
                       _btn(3, Icons.restaurant_menu, 'Nutrição'),
                       _btn(4, Icons.bedtime_rounded, 'Sono'),
-                      _btn(5, Icons.more_horiz, 'Mais'),
+                      _btn(5, Icons.newspaper_rounded, 'Notícias'),
+                      _btn(6, Icons.more_horiz, 'Mais'),
                     ],
                   ),
                 ),
@@ -227,6 +250,42 @@ class _ShellEstado extends State<Shell> with SingleTickerProviderStateMixin {
           ),
         ],
       ),
+    );
+  }
+}
+
+
+/// Logo do app como marca d'água no canto superior direito de todas as telas.
+/// Fica no mesmo lugar em qualquer tela e não bloqueia toques.
+class MarcaDagua extends StatelessWidget {
+  final Widget child;
+  const MarcaDagua({super.key, required this.child});
+
+  static const double tamanho = 44;
+
+  @override
+  Widget build(BuildContext context) {
+    final topo = MediaQuery.of(context).padding.top;
+    return Stack(
+      children: [
+        Positioned.fill(child: child),
+        Positioned(
+          top: topo + 10,
+          right: 16,
+          width: tamanho,
+          height: tamanho,
+          child: IgnorePointer(
+            child: Opacity(
+              opacity: .5,
+              child: Image.asset(
+                'assets/marca/logo_mt.png',
+                fit: BoxFit.contain,
+                filterQuality: FilterQuality.medium,
+              ),
+            ),
+          ),
+        ),
+      ],
     );
   }
 }

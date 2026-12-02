@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io' show gzip;
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:firebase_core/firebase_core.dart';
@@ -24,6 +25,29 @@ String norm(String s) {
       .replaceAll(RegExp(r'[^a-z0-9 ]'), ' ')
       .replaceAll(RegExp(r'\s+'), ' ')
       .trim();
+}
+
+/// Compacta o mapa de dados (JSON + gzip + base64) para caber no limite de
+/// 1 MB por documento do Firestore (o texto repetitivo encolhe ~8x).
+String comprimirJson(Map<String, dynamic> m) =>
+    base64Encode(gzip.encode(utf8.encode(jsonEncode(m))));
+
+Map<String, dynamic> descomprimirJson(String z) => Map<String, dynamic>.from(
+    jsonDecode(utf8.decode(gzip.decode(base64Decode(z)))) as Map);
+
+/// "Impressão digital" dos dados: muda quando o usuário altera algo.
+/// Ignora o carimbo de hora e campos que mudam sozinhos (passos e XP).
+String impressaoDados(Map<String, dynamic> m) {
+  final c = Map<String, dynamic>.from(m)
+    ..remove('atualizado_em')
+    ..remove('passos')
+    ..remove('xp');
+  var h = 0x811c9dc5;
+  for (final b in utf8.encode(jsonEncode(c))) {
+    h ^= b;
+    h = (h * 0x01000193) & 0xFFFFFFFF;
+  }
+  return h.toRadixString(16);
 }
 
 String chaveData(DateTime d) => '${d.year}-${d.month}-${d.day}';
@@ -296,53 +320,222 @@ int _weekday(String n) {
   return 7;
 }
 
+// Série x repetições em vários formatos: "3x10", "4 x 8-12", "3 séries de 10",
+// "3 séries • 10 repetições", "3 sets of 12", e linhas de tabela ("Supino | 4 | 8-12").
+const _faixaReps = r'(\d{1,3}(?:(?:\s*[–\-]\s*|\s+a\s+)\d{1,3})?)';
+final _reSerieX = RegExp(r'(\d{1,2})\s*[xX×]\s*' + _faixaReps);
+final _reSerieTxt = RegExp(
+    r'(\d{1,2})\s*(?:s[eé]ries?|sets?)\s*(?:de\s+|of\s+|x\s*)?[•·|:,/\-–—]*\s*' +
+        _faixaReps);
+final _reTabela = RegExp(r'[|;\t]\s*(\d{1,2})\s*[|;\t]\s*' + _faixaReps);
+final _reTabelaEsp = RegExp(r'\s{2,}(\d{1,2})\s{2,}' + _faixaReps);
+
+class _SerieRep {
+  final int inicio, series;
+  final String reps;
+  const _SerieRep(this.inicio, this.series, this.reps);
+}
+
+_SerieRep? _acharSerieRep(String line) {
+  for (final re in [_reSerieX, _reSerieTxt, _reTabela, _reTabelaEsp]) {
+    final m = re.firstMatch(line);
+    if (m == null) continue;
+    final series = int.parse(m.group(1)!);
+    if (series < 1 || series > 12) continue;
+    final reps = m
+        .group(2)!
+        .replaceAll(RegExp(r'\s+a\s+'), '-')
+        .replaceAll(RegExp(r'\s'), '')
+        .replaceAll('–', '-');
+    return _SerieRep(m.start, series, reps);
+  }
+  return null;
+}
+
+String _limparNome(String s) {
+  var t = s.trim();
+  t = t.replaceFirst(RegExp(r'^[\s•\-–—\*·▪●○◦>]+'), '');
+  t = t.replaceFirst(RegExp(r'^\d{1,2}\s*[\.\)\-–]\s+'), '');
+  t = t.replaceFirst(RegExp(r'[\s\-–—:|•·,;]+$'), '');
+  return t.trim();
+}
+
+bool _pareceNome(String nome) {
+  if (RegExp(r'[A-Za-zÀ-ÿ]').allMatches(nome).length < 3) return false;
+  final n = norm(nome);
+  return !RegExp(r'^(semana|descanso|intervalo|aquecimento|alongamento|obs|observac|orientac|cardio$|total|tempo|carga)')
+      .hasMatch(n);
+}
+
+final _reDiaSemana = RegExp(
+    r'^(?:treino [a-z0-9] )?(segunda|terca|quarta|quinta|sexta|sabado|domingo)\b( feira)?(.*)$');
+final _reDiaAbrev = RegExp(r'^(seg|ter|qua|qui|sex|sab|dom)( |$)');
+final _reDiaLetra = RegExp(r'^(treino|dia|ficha)\s+([a-z]|\d{1,2})\b');
+
+int _weekdayAbrev(String n) {
+  if (n.startsWith('seg')) return 1;
+  if (n.startsWith('ter')) return 2;
+  if (n.startsWith('qua')) return 3;
+  if (n.startsWith('qui')) return 4;
+  if (n.startsWith('sex')) return 5;
+  if (n.startsWith('sab')) return 6;
+  return 7;
+}
+
+/// Lê o texto de um PDF de treino. Aceita o PDF exportado pelo próprio app,
+/// o modelo antigo ("• Supino — 3x10") e formatos comuns: dias da semana ou
+/// "Treino A/B/C", "3x10", "3 séries de 10", tabelas e listas numeradas.
 List<Dia> lerPlano(String bruto, List<Exercicio> lib) {
-  final texto = bruto
-      .replaceAll(RegExp(r'PLANO DE TREINO.*?P[áa]gina\s*\d+'), '\n')
-      .replaceAll('•', '\n•');
-  final diaRe =
-      RegExp(r'^(segunda|terca|quarta|quinta|sexta|sabado|domingo)( feira)?$');
-  final exRe = RegExp(
-      r'^[•\-\*]\s*(.+?)\s*[—–-]\s*(\d+)\s*[x×X]\s*(\d+(?:\s*[–-]\s*\d+)?)');
+  final texto = bruto.replaceAll(
+      RegExp(r'PLANO DE TREINO.*?P[áa]gina\s*\d+', dotAll: true), '\n');
   final dias = <Dia>[];
   Dia? atual;
   var grupo = '';
+  String? pendNome; // nome visto numa linha e detalhes (séries/reps) na seguinte
+  var pendVida = 0;
+
+  Dia novoDia(int wd, String foco) {
+    final ja = dias.where((d) => d.weekday == wd);
+    if (ja.isNotEmpty) {
+      final d = ja.first;
+      if (foco.isNotEmpty && d.foco.isEmpty) d.foco = foco;
+      return d;
+    }
+    final d = Dia(nome: _nomesDia[wd]!, weekday: wd, foco: foco, itens: []);
+    dias.add(d);
+    return d;
+  }
+
+  int proximoWeekdayLivre() {
+    for (var wd = 1; wd <= 7; wd++) {
+      if (!dias.any((d) => d.weekday == wd)) return wd;
+    }
+    return 7;
+  }
+
+  String focoDe(String line) {
+    var t = line.trim();
+    t = t.replaceFirst(
+        RegExp(r'^(treino|dia|ficha)\s+([A-Za-z]|\d{1,2})\b\s*[–—\-:|]?\s*',
+            caseSensitive: false),
+        '');
+    t = t.replaceFirst(
+        RegExp(
+            r'^(segunda|ter[çc]a|quarta|quinta|sexta|s[áa]bado|domingo)(?:[\s\-]*feira)?|^(seg|ter|qua|qui|sex|s[áa]b|dom)\b',
+            caseSensitive: false),
+        '');
+    return t.replaceFirst(RegExp(r'^[\s–—\-:|]+'), '').trim();
+  }
+
+  final linhas = <String>[];
   for (final l in texto.split(RegExp(r'\r?\n'))) {
     final line = l.trim();
     if (line.isEmpty) continue;
+    // Várias linhas de exercício coladas com "•": separa.
+    final qtd = [_reSerieX, _reSerieTxt]
+        .fold<int>(0, (s, re) => s + re.allMatches(line).length);
+    if (qtd >= 2 && line.contains('•')) {
+      for (final p in line.split('•')) {
+        if (p.trim().isNotEmpty) linhas.add('• ${p.trim()}');
+      }
+    } else {
+      linhas.add(line);
+    }
+  }
+
+  for (final line in linhas) {
     final n = norm(line);
+    if (n.isEmpty) continue;
     if (n.startsWith('orientacoes gerais')) break;
-    if (diaRe.hasMatch(n)) {
-      final wd = _weekday(n);
-      atual = Dia(nome: _nomesDia[wd]!, weekday: wd, itens: []);
-      dias.add(atual);
-      grupo = '';
+    if (n == 'meu treino' ||
+        n.startsWith('plano semanal') ||
+        n.startsWith('plano de treino') ||
+        RegExp(r'^pagina \d+').hasMatch(n) ||
+        n.startsWith('exportado em')) {
       continue;
     }
+    final sr = _acharSerieRep(line);
+
+    // Cabeçalho de dia (só quando a linha não é um exercício).
+    if (sr == null) {
+      final md = _reDiaSemana.firstMatch(n);
+      if (md != null && n.split(' ').length <= 8) {
+        atual = novoDia(_weekday(md.group(1)!), focoDe(line));
+        grupo = '';
+        pendNome = null;
+        continue;
+      }
+      if (_reDiaAbrev.hasMatch(n) && n.split(' ').length <= 5) {
+        atual = novoDia(_weekdayAbrev(n), focoDe(line));
+        grupo = '';
+        pendNome = null;
+        continue;
+      }
+      if (_reDiaLetra.hasMatch(n) && n.split(' ').length <= 8) {
+        atual = novoDia(proximoWeekdayLivre(), focoDe(line));
+        grupo = '';
+        pendNome = null;
+        continue;
+      }
+    }
     if (atual == null) continue;
-    if (n.startsWith('foco')) {
+    if (sr == null && n.startsWith('foco')) {
       atual.foco = line.replaceFirst(RegExp(r'^[Ff]oco:\s*'), '');
       continue;
     }
-    final m = exRe.firstMatch(line);
-    if (m != null) {
-      final nome = m.group(1)!.trim();
+
+    if (sr != null) {
+      final prefixo = _limparNome(line.substring(0, sr.inicio));
+      String nome;
+      var grp = grupo;
+      if (pendNome != null && pendVida > 0 && !_pareceNomeComDetalhe(prefixo)) {
+        // Formato do PDF exportado: "1. Nome" e, na linha seguinte,
+        // "Grupo • 3 séries • 10 repetições".
+        nome = pendNome;
+        if (prefixo.isNotEmpty) grp = prefixo;
+      } else {
+        nome = prefixo;
+      }
+      pendNome = null;
+      if (!_pareceNome(nome)) continue;
       final r = melhor(nome, lib);
       atual.itens.add(Item(
         exId: (r.ex != null && r.score >= 0.6) ? r.ex!.id : '',
         nome: nome,
-        grupo: grupo.isEmpty ? 'Outros' : grupo,
-        series: int.parse(m.group(2)!),
-        reps: m.group(3)!.replaceAll(RegExp(r'\s'), ''),
+        grupo: grp.isEmpty
+            ? ((r.ex != null && r.score >= 0.6) ? r.ex!.grupo : 'Outros')
+            : grp,
+        series: sr.series,
+        reps: sr.reps,
       ));
       continue;
     }
+
+    // Linha sem séries/reps: título de grupo (MAIÚSCULAS) ou nome à espera de detalhes.
     if (line == line.toUpperCase() && RegExp(r'[A-ZÀ-Ú]').hasMatch(line)) {
       final t = line.toLowerCase();
       grupo = t[0].toUpperCase() + t.substring(1);
+      pendNome = null;
+      continue;
+    }
+    final cand = _limparNome(line);
+    final item = RegExp(r'^\s*(?:\d{1,2}\s*[\.\)\-–]\s+|[•\-\*·▪●○◦>]\s*)').hasMatch(line);
+    if (item && _pareceNome(cand)) {
+      pendNome = cand;
+      pendVida = 2;
+    } else if (pendVida > 0) {
+      pendVida--;
     }
   }
   return dias.where((d) => d.itens.isNotEmpty).toList();
+}
+
+/// O prefixo antes de "3 séries..." é um nome de exercício completo (e não só o
+/// grupo muscular da linha de detalhes)? Grupos são curtos e sem números.
+bool _pareceNomeComDetalhe(String prefixo) {
+  if (prefixo.isEmpty) return false;
+  final palavras = prefixo.split(RegExp(r'\s+'));
+  return palavras.length >= 4 || RegExp(r'\d').hasMatch(prefixo);
 }
 
 // ---------- Estado do app ----------
@@ -350,7 +543,8 @@ List<Dia> lerPlano(String bruto, List<Exercicio> lib) {
 class Sugestao {
   final double carga;
   final bool subir;
-  const Sugestao(this.carga, this.subir);
+  final bool reduzir; // duas vezes "Pesado" seguidas: recuar cerca de 10%
+  const Sugestao(this.carga, this.subir, {this.reduzir = false});
 }
 
 // ---------- XP: valores e níveis ----------
@@ -424,6 +618,7 @@ class AppState extends ChangeNotifier {
   bool manterTela = true; // não desligar a tela com o app aberto
   Map<String, dynamic> anatomia = {}; // id do exercício -> músculos, execução, dicas
   bool aquecimento = false; // bloco de aquecimento no topo do treino
+  bool avisoBanco = true; // avisa para ajustar o banco (exercícios com Banco no equipamento)
   late SharedPreferences _p;
 
   // Passos e academia
@@ -495,6 +690,9 @@ class AppState extends ChangeNotifier {
       return 'A nuvem não iniciou${erroNuvem == null ? '' : ': $erroNuvem'}';
     }
     try {
+      try {
+        await _g.signOut();
+      } catch (_) {}
       final c = await _g.signIn();
       if (c == null) return 'Login cancelado';
       final a = await c.authentication;
@@ -592,6 +790,7 @@ class AppState extends ChangeNotifier {
       manterTela = _p.getBool(_k('manter_tela')) ?? true;
     }
     aquecimento = _p.getBool(_k('aquecimento')) ?? false;
+    avisoBanco = _p.getBool(_k('aviso_banco')) ?? true;
     if (_inicioAjustado && inicioPlano != null) {
       await _p.setString(_k('inicio_plano'), inicioPlano!.toIso8601String());
       _inicioAjustado = false;
@@ -699,7 +898,7 @@ class AppState extends ChangeNotifier {
         .toList();
     passosHoje.value = passos[chaveData(DateTime.now())] ?? 0;
     lib = [
-      ..._base.map(_comOverEx),
+      ..._baseVisivel(),
       ..._lista(d['custom'])
           .map((e) => Exercicio.fromJson(Map<String, dynamic>.from(e as Map))),
     ];
@@ -786,18 +985,57 @@ class AppState extends ChangeNotifier {
     _timerEnvio = Timer(const Duration(seconds: 2), _enviar);
   }
 
+  /// Grava os dados na nuvem (compactados) e guarda o que foi enviado,
+  /// para saber depois se existem alterações ainda não enviadas.
+  Future<void> _gravarNuvem(String u) async {
+    final m = _empacotar();
+    final z = comprimirJson(m);
+    if (z.length > 900000) {
+      throw Exception(
+          'Seus dados passaram do limite de 1 MB da nuvem. Exporte um backup.');
+    }
+    await _doc(u).set({'z': z, 'v': 3, 'atualizado_em': m['atualizado_em']});
+    await _p.setString(_k('sync_imp'), impressaoDados(m));
+    await _p.setString(_k('sync_ts'), '${m['atualizado_em']}');
+  }
+
   void _enviar() {
     final u = uid;
     if (u == null || !nuvemOk || !_nuvemPronta) return;
     try {
-      _doc(u).set(_empacotar()).then((_) {
+      _gravarNuvem(u).then((_) {
         ultimaSync = DateTime.now();
         erroNuvem = null;
       }).catchError((Object e) {
         erroNuvem = '$e';
+        _tentarEnviarDepois();
       });
     } catch (e) {
       erroNuvem = '$e';
+      _tentarEnviarDepois();
+    }
+  }
+
+  /// Se o envio falhou (sem internet, por exemplo), tenta de novo sozinho.
+  void _tentarEnviarDepois() {
+    _timerRetry?.cancel();
+    _timerRetry = Timer(const Duration(seconds: 30), _enviar);
+  }
+
+  /// Existem alterações no aparelho que ainda não foram para a nuvem?
+  bool get temPendenteNuvem {
+    if (uid == null) return false;
+    final imp = _p.getString(_k('sync_imp'));
+    return imp == null || imp != impressaoDados(_empacotar());
+  }
+
+  /// Chamado ao sair e ao voltar para o app: garante que nada fique só no celular.
+  void sincronizarSeNecessario() {
+    if (uid == null || !nuvemOk || sincronizando || _aplicando) return;
+    if (!_nuvemPronta || erroNuvem != null) {
+      sincronizar();
+    } else if (temPendenteNuvem) {
+      _enviar();
     }
   }
 
@@ -808,16 +1046,58 @@ class AppState extends ChangeNotifier {
   }
 
   /// Traz os dados da nuvem (ou envia os do aparelho se a conta é nova).
+  /// O Firestore só aceita quem tem sessão no Firebase Auth. O app pode mostrar
+  /// a conta como entrada (dados guardados no celular) mesmo sem essa sessão;
+  /// aqui ela é refeita em silêncio, sem pedir login de novo.
+  Future<bool> _garantirAuth() async {
+    if (!nuvemOk) return false;
+    if (FirebaseAuth.instance.currentUser != null) return true;
+    try {
+      final c = await _g.signInSilently();
+      if (c == null) return false;
+      final a = await c.authentication;
+      final cred = GoogleAuthProvider.credential(
+          accessToken: a.accessToken, idToken: a.idToken);
+      final r = await FirebaseAuth.instance.signInWithCredential(cred);
+      // Conta diferente da guardada: não mistura os dados das duas.
+      if (r.user == null || r.user!.uid != uid) return false;
+      _guardarConta(c);
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
   Future<void> sincronizar() async {
     final u = uid;
     if (u == null || !nuvemOk) return;
+    if (!await _garantirAuth()) {
+      erroNuvem =
+          'Sessão do Google expirada. Saia da conta e entre de novo com o Google (seus dados do celular continuam salvos).';
+      _timerRetry?.cancel();
+      _timerRetry = Timer(const Duration(seconds: 60), () => sincronizar());
+      notifyListeners();
+      return;
+    }
     sincronizando = true;
     try {
       final snap =
           await _doc(u).get().timeout(const Duration(seconds: 20));
-      final d = snap.data();
+      final d0 = snap.data();
+      final d = (d0 != null && d0['z'] is String)
+          ? descomprimirJson(d0['z'] as String)
+          : d0;
+      // Alterações feitas no aparelho (ex.: sem internet) que ainda não
+      // foram para a nuvem. Se a nuvem não mudou desde o último envio,
+      // o aparelho é a versão mais nova e não pode ser sobrescrito.
+      final impSalva = _p.getString(_k('sync_imp'));
+      final tsSalvo = _p.getString(_k('sync_ts'));
+      final tsNuvem = d == null ? null : d['atualizado_em'];
+      final pendenteLocal =
+          impSalva != null && impSalva != impressaoDados(_empacotar());
+      final manterLocal = pendenteLocal && tsSalvo != null && tsNuvem == tsSalvo;
       _aplicando = true;
-      if (snap.exists && d != null && d.isNotEmpty) {
+      if (snap.exists && d != null && d.isNotEmpty && !manterLocal) {
         // Mescla as sessões locais e da nuvem antes de aplicar os dados.
         // Assim, uma sessão salva no aparelho não some se ainda não chegou ao Firebase.
         final sessoesMescladas = <String, Map<String, dynamic>>{};
@@ -834,14 +1114,14 @@ class AppState extends ChangeNotifier {
 
         _aplicar(d);
         await _salvarTudoLocal();
-      } else {
+      } else if (!manterLocal) {
         await _adotarLegado();
       }
       _aplicando = false;
       _nuvemPronta = true;
       // Persiste também a união no Firebase, não apenas no aparelho.
       if (snap.exists && d != null && d.isNotEmpty) {
-        await _doc(u).set(_empacotar());
+        await _gravarNuvem(u);
       } else {
         _enviar();
       }
@@ -908,7 +1188,7 @@ class AppState extends ChangeNotifier {
       feitos = ((m['dias_concluidos'] as List?) ?? const [])
           .map((e) => '$e')
           .toSet();
-      lib = [..._base.map(_comOverEx), ...lib.where((e) => e.custom)];
+      lib = [..._baseVisivel(), ...lib.where((e) => e.custom)];
       for (final d in plano) {
         for (final it in d.itens) {
           if (it.exId.isNotEmpty && ex(it.exId) == null) {
@@ -941,7 +1221,7 @@ class AppState extends ChangeNotifier {
       }
       if (m['exercicios_editados'] is Map) {
         exOver = Map<String, dynamic>.from(m['exercicios_editados'] as Map);
-        lib = [..._base.map(_comOverEx), ...lib.where((e) => e.custom)];
+        lib = [..._baseVisivel(), ...lib.where((e) => e.custom)];
       }
       alimentos = [
         ..._alimBase.map(_comOverAlim),
@@ -1004,6 +1284,7 @@ class AppState extends ChangeNotifier {
     exOver.remove(id);
     final i = lib.indexWhere((x) => x.id == id);
     final b = _base.where((x) => x.id == id).toList();
+    if (i < 0 && b.isNotEmpty) lib.add(b.first);
     if (i >= 0 && b.isNotEmpty) {
       lib[i] = b.first;
       for (final d in plano) {
@@ -1020,9 +1301,25 @@ class AppState extends ChangeNotifier {
   }
 
   Future<void> excluirExercicio(String id) async {
-    lib.removeWhere((x) => x.id == id && x.custom);
+    final i = lib.indexWhere((x) => x.id == id);
+    if (i < 0) return;
+    final e = lib[i];
+    if (!e.custom) {
+      // Exercício da biblioteca padrão: fica guardado como "oculto" junto das edições.
+      exOver[id] = {...e.toJson(), 'oculto': true};
+      await _p.setString(_k('ex_over'), jsonEncode(exOver));
+    }
+    lib.removeWhere((x) => x.id == id);
     await atualizarPlano();
   }
+
+  bool _exOculto(String id) {
+    final o = exOver[id];
+    return o is Map && o['oculto'] == true;
+  }
+
+  Iterable<Exercicio> _baseVisivel() =>
+      _base.where((e) => !_exOculto(e.id)).map(_comOverEx);
 
   // ---------- Nutrição ----------
   Alimento _comOverAlim(Alimento a) {
@@ -1786,7 +2083,7 @@ class AppState extends ChangeNotifier {
     final u = uid;
     if (u != null && nuvemOk && _nuvemPronta && !_aplicando) {
       try {
-        await _doc(u).set(_empacotar()).timeout(const Duration(seconds: 15));
+        await _gravarNuvem(u).timeout(const Duration(seconds: 15));
         ultimaSync = DateTime.now();
         erroNuvem = null;
       } catch (e) {
@@ -1796,7 +2093,88 @@ class AppState extends ChangeNotifier {
     } else {
       _agendarEnvio();
     }
+    // Cópia de segurança separada na conta, a cada treino finalizado.
+    if (s.completo) unawaited(_backupNuvem());
     notifyListeners();
+  }
+
+  // ---------- Backups automáticos na conta ----------
+  static const _maxBackups = 10;
+
+  CollectionReference<Map<String, dynamic>> _colBackups(String u) =>
+      FirebaseFirestore.instance
+          .collection('users')
+          .doc(u)
+          .collection('backups');
+
+  /// Guarda uma cópia do estado atual e mantém só as [_maxBackups] mais novas.
+  Future<void> _backupNuvem() async {
+    final u = uid;
+    if (u == null || !nuvemOk || !_nuvemPronta || _aplicando) return;
+    try {
+      final m = _empacotar();
+      final z = comprimirJson(m);
+      if (z.length > 900000) return;
+      final agora = DateTime.now();
+      await _colBackups(u).doc('${agora.millisecondsSinceEpoch}').set({
+        'z': z,
+        'v': 3,
+        'criado_em': agora.toIso8601String(),
+        'sessoes': sessoes.length,
+      }).timeout(const Duration(seconds: 20));
+      final q = await _colBackups(u)
+          .orderBy('criado_em', descending: true)
+          .get()
+          .timeout(const Duration(seconds: 20));
+      for (final d in q.docs.skip(_maxBackups)) {
+        await d.reference.delete();
+      }
+    } catch (_) {
+      // Backup é um extra: se falhar (sem internet), o envio normal continua valendo.
+    }
+  }
+
+  /// Lista os backups da conta, do mais novo para o mais antigo.
+  Future<List<Map<String, dynamic>>> listarBackups() async {
+    final u = uid;
+    if (u == null || !nuvemOk) return [];
+    final q = await _colBackups(u)
+        .orderBy('criado_em', descending: true)
+        .get()
+        .timeout(const Duration(seconds: 20));
+    return [
+      for (final d in q.docs)
+        {
+          'id': d.id,
+          'criado_em': d.data()['criado_em'],
+          'sessoes': d.data()['sessoes'] ?? 0,
+        }
+    ];
+  }
+
+  /// Volta o app para o estado de um backup. Retorna null se deu certo.
+  Future<String?> restaurarBackup(String id) async {
+    final u = uid;
+    if (u == null || !nuvemOk) return 'Entre com o Google primeiro.';
+    try {
+      final snap = await _colBackups(u)
+          .doc(id)
+          .get()
+          .timeout(const Duration(seconds: 20));
+      final z = snap.data()?['z'];
+      if (z is! String) return 'Backup não encontrado.';
+      final d = Map<String, dynamic>.from(descomprimirJson(z));
+      _aplicando = true;
+      _aplicar(d);
+      await _salvarTudoLocal();
+      _aplicando = false;
+      await _gravarNuvem(u);
+      notifyListeners();
+      return null;
+    } catch (e) {
+      _aplicando = false;
+      return 'Não consegui restaurar: $e';
+    }
   }
 
   /// Nível de treino atual (só sobe, nunca desce por excluir um treino).
@@ -2070,6 +2448,12 @@ class AppState extends ChangeNotifier {
     }
   }
 
+  Future<void> setAvisoBanco(bool v) async {
+    avisoBanco = v;
+    await _p.setBool(_k('aviso_banco'), v);
+    notifyListeners();
+  }
+
   Future<void> setAquecimento(bool v) async {
     aquecimento = v;
     await _p.setBool(_k('aquecimento'), v);
@@ -2130,7 +2514,30 @@ class AppState extends ChangeNotifier {
     return achado;
   }
 
+  /// Repetições (uma por série) da última vez que este exercício foi feito.
+  String? ultimasReps(String nome) {
+    final m = _ultimoRegistro(nome);
+    if (m == null) return null;
+    final r = '${m['reps'] ?? ''}'.trim();
+    return r.isEmpty ? null : r;
+  }
+
+  /// Registros mais recentes deste exercício (do mais novo para o mais antigo).
+  List<Map<String, dynamic>> _ultimosRegistros(String nome, int n) {
+    final achados = <MapEntry<DateTime, Map<String, dynamic>>>[];
+    for (final s in sessoes) {
+      final dt = DateTime.tryParse(s.data);
+      if (dt == null || s.detalhes == null) continue;
+      for (final m in s.detalhes!) {
+        if (m['nome'] == nome) achados.add(MapEntry(dt, m));
+      }
+    }
+    achados.sort((a, b) => b.key.compareTo(a.key));
+    return [for (final e in achados.take(n)) e.value];
+  }
+
   /// Sugestão para hoje pelo RPE da última vez: Fácil sobe; Ok/Pesado mantém.
+  /// Duas vezes "Pesado" seguidas sem subir: recua cerca de 10%.
   /// Sem RPE: sobe se todas as séries saíram com a mesma carga.
   Sugestao? sugestaoCarga(String nome, int series) {
     final m = _ultimoRegistro(nome);
@@ -2139,61 +2546,25 @@ class AppState extends ChangeNotifier {
     if (u.isEmpty || u.first <= 0) return null;
     final passo = u.last >= 20 ? 2.5 : 1.0;
     final rpe = (m['rpe'] ?? '') as String;
+    final regs = _ultimosRegistros(nome, 2);
+    if (rpe == 'Pesado' && regs.length >= 2) {
+      final u2 = _cargasDe(regs[1]);
+      final rpe2 = (regs[1]['rpe'] ?? '') as String;
+      if (rpe2 == 'Pesado' && u2.isNotEmpty && u2.last >= u.last) {
+        final novo = ((u.last * 0.9) / passo).floor() * passo;
+        if (novo > 0 && novo < u.last) {
+          return Sugestao(novo, false, reduzir: true);
+        }
+      }
+    }
     if (rpe == 'Fácil') return Sugestao(u.last + passo, true);
     if (rpe == 'Ok' || rpe == 'Pesado') return Sugestao(u.last, false);
     if (u.length < series || !u.every((c) => c == u.first)) return null;
     return Sugestao(u.first + passo, true);
   }
 
-  // ---------- Exercícios do treino em andamento (sessão ainda não salva) ----------
-  final Set<String> _runFeitos = {};
-  final Set<String> _runExcl = {};
-  String _kRun(String nome, String diaNome) =>
-      '${chaveData(DateTime.now())}|$diaNome|$nome';
-  String _pRun(String diaNome) => '${chaveData(DateTime.now())}|$diaNome|';
-
-  /// Marca o exercício como finalizado no treino em andamento (fica travado).
-  void marcarRunFeito(String nome, String diaNome) {
-    if (_runFeitos.add(_kRun(nome, diaNome))) notifyListeners();
-  }
-
-  /// Marca o exercício como excluído só de hoje.
-  void marcarRunExcluido(String nome, String diaNome) {
-    if (_runExcl.add(_kRun(nome, diaNome))) notifyListeners();
-  }
-
-  /// Reconstrói a lista ao retomar um treino salvo (sem avisar a tela).
-  void definirRun(String diaNome, Iterable<String> feitos, Iterable<String> excl) {
-    final p = _pRun(diaNome);
-    _runFeitos.removeWhere((k) => k.startsWith(p));
-    _runExcl.removeWhere((k) => k.startsWith(p));
-    for (final n in feitos) {
-      _runFeitos.add('$p$n');
-    }
-    for (final n in excl) {
-      _runExcl.add('$p$n');
-    }
-  }
-
-  /// Treino de hoje terminou ou foi abandonado: libera a lista temporária.
-  void limparRun(String diaNome) {
-    final p = _pRun(diaNome);
-    final a = _runFeitos.length + _runExcl.length;
-    _runFeitos.removeWhere((k) => k.startsWith(p));
-    _runExcl.removeWhere((k) => k.startsWith(p));
-    if (_runFeitos.length + _runExcl.length != a) notifyListeners();
-  }
-
-  bool excluidoHojeEx(String nome, String diaNome) =>
-      _runExcl.contains(_kRun(nome, diaNome));
-
-  /// Já feito ou excluído hoje: não entra mais na fila do treino.
-  bool resolvidoHojeEx(String nome, String diaNome) =>
-      feitoHojeEx(nome, diaNome) || excluidoHojeEx(nome, diaNome);
-
-  /// Exercício já registrado hoje neste dia do plano (inclui o treino em andamento).
+  /// Exercício já registrado hoje neste dia do plano.
   bool feitoHojeEx(String nome, String diaNome) {
-    if (_runFeitos.contains(_kRun(nome, diaNome))) return true;
     final k = chaveData(DateTime.now());
     for (final s in sessoes) {
       final dt = DateTime.tryParse(s.data);

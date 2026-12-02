@@ -3,14 +3,7 @@ import 'state.dart';
 import 'telas.dart';
 import 'fotos.dart';
 import 'cardio.dart';
-
-final _estiloContornoPlano = OutlinedButton.styleFrom(
-  foregroundColor: Colors.white,
-  minimumSize: const Size.fromHeight(56),
-  shape: const StadiumBorder(),
-  side: const BorderSide(color: Color(0xFF0050E6), width: 0.8),
-  textStyle: const TextStyle(fontSize: 18, fontWeight: FontWeight.w600),
-);
+import 'dialogos.dart';
 
 const _nomesDiaSemana = {
   1: 'Segunda-feira',
@@ -41,8 +34,8 @@ Future<bool> trocarExercicio(BuildContext context, Item it) async {
 }
 
 Future<bool> editarSeriesReps(BuildContext context, Item it) async {
-  final r = await showDialog<bool>(
-    context: context,
+  final r = await mostrarPainelApp<bool>(
+    context,
     builder: (_) => _DialogoSeries(it: it),
   );
   return r == true;
@@ -71,40 +64,72 @@ class _DialogoSeriesEstado extends State<_DialogoSeries> {
     super.dispose();
   }
 
+  void _passo(int d) {
+    final n = (int.tryParse(_s.text.trim()) ?? widget.it.series) + d;
+    setState(() => _s.text = '${n.clamp(1, 20)}');
+  }
+
+  Widget _botaoRedondo(IconData ic, VoidCallback f) => InkWell(
+        customBorder: const CircleBorder(),
+        onTap: f,
+        child: Container(
+          width: 46,
+          height: 46,
+          decoration: BoxDecoration(
+            shape: BoxShape.circle,
+            color: kAzul.withOpacity(.18),
+            border: Border.all(color: kAzul.withOpacity(.6)),
+          ),
+          child: Icon(ic, color: Colors.white),
+        ),
+      );
+
   @override
   Widget build(BuildContext context) {
-    return AlertDialog(
-      title: const Text('Séries e repetições'),
-      content: Column(
+    return PainelApp(
+      nome: 'Séries e repetições',
+      subtitulo: widget.it.nome,
+      icone: Icons.tune_rounded,
+      child: Column(
         mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          TextField(
-            controller: _s,
-            keyboardType: TextInputType.number,
-            decoration: const InputDecoration(labelText: 'Séries'),
+          Row(
+            children: [
+              _botaoRedondo(Icons.remove_rounded, () => _passo(-1)),
+              const SizedBox(width: 12),
+              Expanded(
+                child: TextField(
+                  controller: _s,
+                  textAlign: TextAlign.center,
+                  keyboardType: TextInputType.number,
+                  style: titulo(30),
+                  decoration: campoApp('Séries'),
+                ),
+              ),
+              const SizedBox(width: 12),
+              _botaoRedondo(Icons.add_rounded, () => _passo(1)),
+            ],
           ),
+          const SizedBox(height: 14),
           TextField(
             controller: _r,
-            decoration: const InputDecoration(
-                labelText: 'Repetições', hintText: 'ex.: 10-12'),
+            style: const TextStyle(fontSize: 18, fontWeight: FontWeight.w600),
+            decoration: campoApp('Repetições', dica: 'ex.: 10-12'),
+          ),
+          const SizedBox(height: 22),
+          BotoesPainel(
+            onCancelar: () => Navigator.pop(context, false),
+            onOk: () {
+              final s = int.tryParse(_s.text.trim());
+              final r = _r.text.replaceAll(RegExp(r'\s'), '');
+              if (s != null && s > 0) widget.it.series = s;
+              if (r.isNotEmpty) widget.it.reps = r;
+              Navigator.pop(context, true);
+            },
           ),
         ],
       ),
-      actions: [
-        TextButton(
-            onPressed: () => Navigator.pop(context, false),
-            child: const Text('Cancelar')),
-        TextButton(
-          onPressed: () {
-            final s = int.tryParse(_s.text.trim());
-            final r = _r.text.replaceAll(RegExp(r'\s'), '');
-            if (s != null && s > 0) widget.it.series = s;
-            if (r.isNotEmpty) widget.it.reps = r;
-            Navigator.pop(context, true);
-          },
-          child: const Text('Salvar'),
-        ),
-      ],
     );
   }
 }
@@ -306,11 +331,11 @@ class _EditarDiaEstado extends State<EditarDiaTela> {
           const SizedBox(height: 10),
           ListaItensEditavel(itens: dia.itens, onChanged: _mudou),
           const SizedBox(height: 8),
-          OutlinedButton.icon(
-            style: _estiloContornoPlano,
-            onPressed: () => adicionarExercicioA(context, dia.itens, _mudou),
-            icon: const Icon(Icons.add),
-            label: const Text('Adicionar exercício'),
+          ItemAcao(
+            icone: Icons.add_circle_outline,
+            tit: 'Adicionar exercício',
+            subtitulo: 'Inclua mais um exercício neste dia',
+            onTap: () => adicionarExercicioA(context, dia.itens, _mudou),
           ),
         ],
       ),
@@ -335,18 +360,14 @@ class _EditarPlanoEstado extends State<EditarPlanoTela> {
           const SnackBar(content: Text('Todos os dias já têm treino.')));
       return;
     }
-    final wd = await showDialog<int>(
-      context: context,
-      builder: (c) => SimpleDialog(
-        title: const Text('Qual dia da semana?'),
-        children: [
-          for (final w in livres)
-            SimpleDialogOption(
-              onPressed: () => Navigator.pop(c, w),
-              child: Text(_nomesDiaSemana[w]!),
-            ),
-        ],
-      ),
+    final wd = await mostrarMenuApp<int>(
+      context,
+      nome: 'Qual dia da semana?',
+      subtitulo: 'Escolha o dia do novo treino',
+      opcoes: [
+        for (final w in livres)
+          OpcaoMenu<int>(w, Icons.calendar_today_rounded, _nomesDiaSemana[w]!),
+      ],
     );
     if (wd == null) return;
     final d = Dia(nome: _nomesDiaSemana[wd]!, weekday: wd, itens: []);
@@ -357,15 +378,26 @@ class _EditarPlanoEstado extends State<EditarPlanoTela> {
   }
 
   Future<void> _excluir(BuildContext context, Dia d) async {
-    final ok = await showDialog<bool>(
-      context: context,
-      builder: (c) => AlertDialog(
-        title: Text('Excluir ${d.nome}?'),
-        content: const Text('O treino desse dia será removido do plano.'),
-        actions: [
-          TextButton(onPressed: () => Navigator.pop(c, false), child: const Text('Cancelar')),
-          TextButton(onPressed: () => Navigator.pop(c, true), child: const Text('Excluir')),
-        ],
+    final ok = await mostrarPainelApp<bool>(
+      context,
+      builder: (c) => PainelApp(
+        nome: 'Excluir ${d.nome}?',
+        icone: Icons.delete_outline_rounded,
+        cor: Colors.redAccent,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            const Text('O treino desse dia será removido do plano.',
+                style: TextStyle(color: kMudo, fontSize: 15)),
+            const SizedBox(height: 22),
+            BotoesPainel(
+              rotuloOk: 'Excluir',
+              onCancelar: () => Navigator.pop(c, false),
+              onOk: () => Navigator.pop(c, true),
+            ),
+          ],
+        ),
       ),
     );
     if (ok == true) await app.removerDia(d);
@@ -407,80 +439,213 @@ class _EditarPlanoEstado extends State<EditarPlanoTela> {
             ),
             footer: Column(
               children: [
-                const SizedBox(height: 6),
-                OutlinedButton.icon(
-                  style: _estiloContornoPlano,
-                  onPressed: () => _novoDia(context),
-                  icon: const Icon(Icons.add),
-                  label: const Text('Adicionar dia'),
+                const SizedBox(height: 14),
+                ItemAcao(
+                  icone: Icons.add_circle_outline,
+                  tit: 'Adicionar dia',
+                  subtitulo: 'Crie um novo dia de treino no plano',
+                  onTap: () => _novoDia(context),
                 ),
-                const SizedBox(height: 10),
-                OutlinedButton.icon(
-                  style: _estiloContornoPlano,
-                  onPressed: () => abrirImportar(
-                      context,
+                ItemAcao(
+                  icone: Icons.picture_as_pdf_outlined,
+                  tit: 'Importar novo PDF',
+                  subtitulo: 'Atualize sua ficha a partir de um arquivo',
+                  onTap: () => abrirImportar(context,
                       (_) => Navigator.of(context).popUntil((r) => r.isFirst)),
-                  icon: const Icon(Icons.picture_as_pdf_outlined),
-                  label: const Text('Importar novo PDF'),
                 ),
               ],
             ),
             children: [
-              for (final d in dias)
+              for (var i = 0; i < dias.length; i++)
                 Padding(
-                  key: ObjectKey(d),
+                  key: ObjectKey(dias[i]),
                   padding: const EdgeInsets.only(bottom: 10),
-                  child: Vidro(
-                    padding: const EdgeInsets.fromLTRB(12, 12, 6, 12),
-                    raio: 22,
-                    child: Row(
-                      children: [
-                        ReorderableDragStartListener(
-                          index: dias.indexOf(d),
-                          child: const Padding(
-                            padding: EdgeInsets.symmetric(horizontal: 7, vertical: 12),
-                            child: Icon(Icons.drag_handle_rounded, color: kMudo, size: 25),
-                          ),
-                        ),
-                        Expanded(
-                          child: InkWell(
-                            borderRadius: BorderRadius.circular(12),
-                            onTap: () => Navigator.push(
-                              context,
-                              MaterialPageRoute(builder: (_) => EditarDiaTela(dia: d)),
-                            ),
-                            child: Padding(
-                              padding: const EdgeInsets.symmetric(vertical: 5),
-                              child: Column(
-                                crossAxisAlignment: CrossAxisAlignment.start,
-                                children: [
-                                  Text(d.nome, style: titulo(24)),
-                                  Text(
-                                    d.foco.isEmpty
-                                        ? '${d.itens.length} exercícios'
-                                        : '${d.foco} • ${d.itens.length} exercícios',
-                                    style: const TextStyle(color: kMudo),
-                                  ),
-                                ],
-                              ),
-                            ),
-                          ),
-                        ),
-                        IconButton(
-                          tooltip: 'Excluir dia',
-                          onPressed: () => _excluir(context, d),
-                          icon: const Icon(Icons.delete_outline, color: Colors.redAccent),
-                        ),
-                        const Icon(Icons.chevron_right, color: kMudo),
-                        const SizedBox(width: 4),
-                      ],
+                  child: _CartaoDiaPlano(
+                    dia: dias[i],
+                    indice: i,
+                    onAbrir: () => Navigator.push(
+                      context,
+                      MaterialPageRoute(
+                          builder: (_) => EditarDiaTela(dia: dias[i])),
                     ),
+                    onExcluir: () => _excluir(context, dias[i]),
                   ),
                 ),
             ],
           );
         },
       ),
+    );
+  }
+}
+
+// ---------- Cartão do dia (Editar plano) ----------
+/// Cor do dia conforme o grupo principal (mesmas cores dos ícones dos exercícios).
+EstiloGrupo _estiloDoDia(Dia d) {
+  final foto = fotoDoDia(d);
+  if (foto == null) return estiloGrupo('');
+  return estiloGrupo(foto.chave);
+}
+
+class _CartaoDiaPlano extends StatelessWidget {
+  final Dia dia;
+  final int indice;
+  final VoidCallback onAbrir;
+  final VoidCallback onExcluir;
+  const _CartaoDiaPlano({
+    required this.dia,
+    required this.indice,
+    required this.onAbrir,
+    required this.onExcluir,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final foto = fotoDoDia(dia);
+    final est = _estiloDoDia(dia);
+    final cor = est.cor;
+    final cartao = Container(
+      height: 100,
+      decoration: BoxDecoration(
+        borderRadius: BorderRadius.circular(24),
+        border: Border.all(color: cor.withOpacity(.32), width: 1),
+      ),
+      child: ClipRRect(
+        borderRadius: BorderRadius.circular(23),
+        child: Material(
+          color: const Color(0xFF0B0B0D),
+          child: InkWell(
+            onTap: onAbrir,
+            child: Stack(
+              fit: StackFit.expand,
+              children: [
+                DecoratedBox(
+                  decoration: BoxDecoration(
+                    gradient: LinearGradient(
+                      begin: Alignment.centerLeft,
+                      end: Alignment.centerRight,
+                      colors: [
+                        cor.withOpacity(.42),
+                        const Color(0xFF0B0B0D),
+                        const Color(0xFF0B0B0D),
+                      ],
+                      stops: const [0, .6, 1],
+                    ),
+                  ),
+                ),
+                if (foto != null)
+                  Positioned(
+                    right: 0,
+                    top: 0,
+                    bottom: 0,
+                    width: 170,
+                    child: ShaderMask(
+                      blendMode: BlendMode.dstIn,
+                      shaderCallback: (r) => const LinearGradient(
+                        begin: Alignment.centerLeft,
+                        end: Alignment.centerRight,
+                        colors: [Colors.transparent, Colors.white, Colors.white],
+                        stops: [0, .5, 1],
+                      ).createShader(r),
+                      child: Image.asset(
+                        fotoAsset(foto),
+                        fit: BoxFit.cover,
+                        alignment: Alignment(foto.ax, -0.7),
+                        gaplessPlayback: true,
+                        errorBuilder: (_, __, ___) => const SizedBox.shrink(),
+                      ),
+                    ),
+                  ),
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(6, 6, 2, 6),
+                  child: Row(
+                    children: [
+                      ReorderableDragStartListener(
+                        index: indice,
+                        child: Padding(
+                          padding: const EdgeInsets.symmetric(
+                              horizontal: 6, vertical: 14),
+                          child: Icon(Icons.drag_handle_rounded,
+                              color: branco(.75), size: 25),
+                        ),
+                      ),
+                      Container(
+                        width: 42,
+                        height: 42,
+                        decoration: BoxDecoration(
+                          color: cor.withOpacity(.18),
+                          borderRadius: BorderRadius.circular(14),
+                          border: Border.all(color: cor.withOpacity(.45)),
+                        ),
+                        child: Icon(est.icone, color: cor, size: 23),
+                      ),
+                      const SizedBox(width: 12),
+                      Expanded(
+                        child: Column(
+                          mainAxisAlignment: MainAxisAlignment.center,
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(dia.nome, style: titulo(26)),
+                            if (dia.foco.isNotEmpty)
+                              Container(
+                                margin: const EdgeInsets.only(top: 1),
+                                padding: const EdgeInsets.symmetric(
+                                    horizontal: 9, vertical: 2),
+                                decoration: BoxDecoration(
+                                  color: cor.withOpacity(.28),
+                                  borderRadius: BorderRadius.circular(20),
+                                  border: Border.all(color: cor.withOpacity(.4)),
+                                ),
+                                child: Text(
+                                  dia.foco,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: const TextStyle(
+                                      fontSize: 12,
+                                      fontWeight: FontWeight.w700,
+                                      color: Colors.white),
+                                ),
+                              ),
+                            const SizedBox(height: 3),
+                            Row(
+                              children: [
+                                Icon(Icons.fitness_center,
+                                    size: 14, color: branco(.8)),
+                                const SizedBox(width: 6),
+                                Text('${dia.itens.length} exercícios',
+                                    style: TextStyle(
+                                        fontSize: 12, color: branco(.85))),
+                              ],
+                            ),
+                          ],
+                        ),
+                      ),
+                      IconButton(
+                        tooltip: 'Excluir dia',
+                        onPressed: onExcluir,
+                        icon: Icon(Icons.delete_outline, color: branco(.62)),
+                      ),
+                      const Icon(Icons.chevron_right, color: Colors.white),
+                      const SizedBox(width: 2),
+                    ],
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+    // Entrada suave: sobe e aparece, um card depois do outro.
+    return TweenAnimationBuilder<double>(
+      tween: Tween(begin: 0, end: 1),
+      duration: Duration(milliseconds: 380 + indice * 90),
+      curve: Curves.easeOutCubic,
+      builder: (_, v, child) => Opacity(
+        opacity: v,
+        child: Transform.translate(offset: Offset(0, 22 * (1 - v)), child: child),
+      ),
+      child: cartao,
     );
   }
 }
@@ -516,8 +681,11 @@ class _TreinoLivreEstado extends State<TreinoLivreTela> {
               clipBehavior: Clip.antiAlias,
               decoration: BoxDecoration(
                 borderRadius: BorderRadius.circular(24),
-                border: Border.all(color: branco(.14)),
                 color: Colors.black,
+              ),
+              foregroundDecoration: BoxDecoration(
+                borderRadius: BorderRadius.circular(24),
+                border: Border.all(color: branco(.14)),
               ),
               child: Stack(
                 children: [
@@ -574,11 +742,11 @@ class _TreinoLivreEstado extends State<TreinoLivreTela> {
           ),
           const SizedBox(height: 14),
           ListaItensEditavel(itens: livre.itens, onChanged: _mudou),
-          OutlinedButton.icon(
-            style: estiloContorno,
-            onPressed: () => adicionarExercicioA(context, livre.itens, _mudou),
-            icon: const Icon(Icons.add),
-            label: const Text('Adicionar exercício'),
+          ItemAcao(
+            icone: Icons.add_circle_outline,
+            tit: 'Adicionar exercício',
+            subtitulo: 'Monte seu treino livre na hora',
+            onTap: () => adicionarExercicioA(context, livre.itens, _mudou),
           ),
         ],
       ),
